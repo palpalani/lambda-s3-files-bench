@@ -1,0 +1,250 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Lambda S3 Files write-back visibility benchmark. Provisions a Writer Lambda,
+  a Reader Lambda, an S3 bucket, an SQS coordination queue, and a minimal VPC
+  with an S3 Gateway Endpoint. Both Lambdas mount the S3 bucket as a POSIX
+  filesystem at /mnt/s3files.
+
+# NOTE: As of 2026-05-02, the S3 Files SAM/CloudFormation property names are
+# still settling. The mount-config block below uses the names that match the
+# AWS Lambda S3 Files announcement (April 21, 2026) and the EFS-style
+# `FileSystemConfigs` shape. If `sam deploy` rejects the property, the most
+# likely deltas are:
+#   * `FileSystemConfigs[].Arn`  may need to be `FileSystemConfigs[].Source`
+#   * `FileSystemConfigs[].LocalMountPath`  may need to be `MountPoint`
+#   * The ARN namespace `arn:aws:s3files:...`  may instead be expressed as
+#     `arn:aws:s3:::<bucket>` directly (as in the announcement post).
+# Update the two `FileSystemConfigs` blocks below if the deploy fails on
+# property validation. The rest of the template is conventional SAM.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally-unique S3 bucket name to mount. Must not already exist.
+  RunPrefix:
+    Type: String
+    Default: bench
+    Description: Object key prefix for benchmark artifacts inside the bucket.
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 240
+    MemorySize: 512
+    Architectures:
+      - arm64
+    LoggingConfig:
+      LogFormat: JSON
+    Environment:
+      Variables:
+        MOUNT_PATH: /mnt/s3files
+        RUN_PREFIX: !Ref RunPrefix
+
+Resources:
+  # --- VPC (S3 Files requires Lambda-in-VPC) -------------------------------
+
+  BenchVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: lambda-s3-files-bench
+
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref BenchVpc
+      CidrBlock: 10.42.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref BenchVpc
+
+  PrivateSubnetRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref BenchVpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Egress for Lambda S3 Files mount + AWS APIs
+      VpcId: !Ref BenchVpc
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All egress (S3 traffic stays on Gateway Endpoint)
+
+  # --- Storage + coordination ---------------------------------------------
+
+  BenchBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireBenchObjects
+            Status: Enabled
+            Prefix: !Sub '${RunPrefix}/'
+            ExpirationInDays: 7
+
+  CoordinationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 3600
+      VisibilityTimeout: 300
+
+  # --- IAM ----------------------------------------------------------------
+
+  WriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: WriterS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${BucketName}'
+                  - !Sub 'arn:aws:s3:::${BucketName}/*'
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                  - elasticfilesystem:ClientRootAccess
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt CoordinationQueue.Arn
+
+  ReaderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReaderS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${BucketName}'
+                  - !Sub 'arn:aws:s3:::${BucketName}/*'
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                Resource: '*'
+
+  # --- Lambdas ------------------------------------------------------------
+
+  WriterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-writer'
+      CodeUri: src/writer/
+      Handler: index.handler
+      Role: !GetAtt WriterRole.Arn
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+      # NOTE: see top-of-file comment about S3 Files property naming.
+      FileSystemConfigs:
+        - Arn: !Sub 'arn:aws:s3:::${BucketName}'
+          LocalMountPath: /mnt/s3files
+
+  WriterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${WriterFunction}'
+      RetentionInDays: 7
+
+  ReaderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-reader'
+      CodeUri: src/reader/
+      Handler: index.handler
+      Role: !GetAtt ReaderRole.Arn
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+      # NOTE: see top-of-file comment about S3 Files property naming.
+      FileSystemConfigs:
+        - Arn: !Sub 'arn:aws:s3:::${BucketName}'
+          LocalMountPath: /mnt/s3files
+
+  ReaderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ReaderFunction}'
+      RetentionInDays: 7
+
+Outputs:
+  WriterFunctionName:
+    Description: Writer Lambda function name (used by bin/bench.mjs)
+    Value: !Ref WriterFunction
+    Export:
+      Name: !Sub '${AWS::StackName}-WriterFunctionName'
+  ReaderFunctionName:
+    Description: Reader Lambda function name (used by bin/bench.mjs)
+    Value: !Ref ReaderFunction
+    Export:
+      Name: !Sub '${AWS::StackName}-ReaderFunctionName'
+  BenchBucketName:
+    Description: S3 bucket mounted by both Lambdas
+    Value: !Ref BenchBucket
+  CoordinationQueueUrl:
+    Description: SQS coordination queue URL
+    Value: !Ref CoordinationQueue

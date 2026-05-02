@@ -1,0 +1,9 @@
+node_modules/
+.aws-sam/
+samconfig.toml
+out/*.csv
+out/*.svg
+!out/bench-sample.csv
+!out/.gitkeep
+.DS_Store
+*.log
